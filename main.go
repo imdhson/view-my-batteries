@@ -2,17 +2,26 @@ package main
 
 import (
 	"cmp"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"io/fs"
 	"log"
+	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 //go:embed static/*
@@ -26,52 +35,71 @@ const (
 	// before it is dropped from the room.
 	offlineRetention = 10 * time.Minute
 	cleanupEvery     = 5 * time.Second
-	maxInfoString    = 64
+
+	maxNameRunes     = 80
+	maxInfoRunes     = 48
+	maxBatteryTime   = 365 * 24 * 3600 // 1 year in seconds
+	maxBatteryBody   = 4 << 10           // 4 KB
+	maxLeaveBody     = 1 << 10           // 1 KB
 
 	// Capacity limits to prevent Resource Exhaustion (DoS)
 	maxRooms        = 10000
 	maxDevices      = 100
 	maxConnsPerRoom = 1000
+
+	// Per-IP rate limiting & SSE concurrency caps
+	maxTrackedIPs = 10000
+	postRate      = 2.0  // tokens per second
+	postBurst     = 20.0 // burst capacity
+	maxSSEPerIP   = 50
 )
 
-// DeviceInfo holds optional, best-effort details the browser could expose.
-// Every field may be empty when the browser does not support the relevant API.
+var (
+	validID    = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	validToken = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+)
+
+// DeviceInfo holds minimal, best-effort details for identifying the device.
 type DeviceInfo struct {
-	OS             string  `json:"os,omitempty"`
-	OSVersion      string  `json:"osVersion,omitempty"`
-	Browser        string  `json:"browser,omitempty"`
-	Model          string  `json:"model,omitempty"`
-	DeviceType     string  `json:"deviceType,omitempty"`
-	ScreenW        int     `json:"screenW,omitempty"`
-	ScreenH        int     `json:"screenH,omitempty"`
-	PixelRatio     float64 `json:"pixelRatio,omitempty"`
-	Cores          int     `json:"cores,omitempty"`
-	MemoryGB       float64 `json:"memoryGB,omitempty"`
-	MaxTouchPoints int     `json:"maxTouchPoints,omitempty"`
-	Language       string  `json:"language,omitempty"`
-	Timezone       string  `json:"timezone,omitempty"`
-	NetType        string  `json:"netType,omitempty"`
-	Downlink       float64 `json:"downlink,omitempty"`
-	RTT            int     `json:"rtt,omitempty"`
-	SaveData       bool    `json:"saveData,omitempty"`
-	Visibility     string  `json:"visibility,omitempty"`
+	OS         string `json:"os,omitempty"`
+	OSVersion  string `json:"osVersion,omitempty"`
+	Browser    string `json:"browser,omitempty"`
+	DeviceType string `json:"deviceType,omitempty"`
 }
 
-func clip(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+// sanitizeText removes ASCII control characters, trims surrounding whitespace,
+// and truncates safely at a UTF-8 rune boundary.
+func sanitizeText(s string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
 	}
-	return s
+	cleaned := strings.TrimSpace(b.String())
+	if utf8.RuneCountInString(cleaned) > maxRunes {
+		runes := []rune(cleaned)
+		cleaned = strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return cleaned
 }
 
 func (i *DeviceInfo) sanitize() {
-	for _, p := range []*string{&i.OS, &i.OSVersion, &i.Browser, &i.Model, &i.DeviceType,
-		&i.Language, &i.Timezone, &i.NetType, &i.Visibility} {
-		*p = clip(*p, maxInfoString)
+	i.OS = sanitizeText(i.OS, maxInfoRunes)
+	i.OSVersion = sanitizeText(i.OSVersion, maxInfoRunes)
+	i.Browser = sanitizeText(i.Browser, maxInfoRunes)
+	switch i.DeviceType {
+	case "", "desktop", "mobile", "tablet":
+	default:
+		i.DeviceType = ""
 	}
 }
 
 // Device represents the latest known state of a single device.
+// ID exposed in JSON is an opaque per-room HMAC-derived public ID so raw client
+// device IDs are never leaked to other viewers.
 type Device struct {
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
@@ -80,14 +108,15 @@ type Device struct {
 	ChargingTime    *float64   `json:"chargingTime"`
 	DischargingTime *float64   `json:"dischargingTime"`
 	Supported       bool       `json:"supported"`
-	UserAgent       string     `json:"userAgent"`
 	Info            DeviceInfo `json:"info"`
 	Online          bool       `json:"online"`
 	ConnectedAt     *time.Time `json:"connectedAt,omitempty"`
 	LastSeen        time.Time  `json:"lastSeen"`
 	UpdatedAt       time.Time  `json:"updatedAt"`
 
-	lastOnline bool // online state as of the last snapshot
+	lastOnline bool     // online state as of the last snapshot
+	tokenHash  [32]byte // SHA-256 hash of deviceToken for ownership checks
+	hasToken   bool
 }
 
 // presence tracks the open SSE connections of a device, which is the
@@ -101,19 +130,20 @@ type presence struct {
 type deviceUpdate struct {
 	RoomID          string     `json:"roomId"`
 	DeviceID        string     `json:"deviceId"`
+	DeviceToken     string     `json:"deviceToken"`
 	Name            string     `json:"name"`
 	Level           *float64   `json:"level"`
 	Charging        *bool      `json:"charging"`
 	ChargingTime    *float64   `json:"chargingTime"`
 	DischargingTime *float64   `json:"dischargingTime"`
 	Supported       bool       `json:"supported"`
-	UserAgent       string     `json:"userAgent"`
 	Info            DeviceInfo `json:"info"`
 }
 
 type leaveRequest struct {
-	RoomID   string `json:"roomId"`
-	DeviceID string `json:"deviceId"`
+	RoomID      string `json:"roomId"`
+	DeviceID    string `json:"deviceId"`
+	DeviceToken string `json:"deviceToken"`
 }
 
 type roomSnapshot struct {
@@ -124,6 +154,7 @@ type roomSnapshot struct {
 // Store holds all in-memory room/device state. Nothing here is persisted to disk.
 type Store struct {
 	mu          sync.Mutex
+	idSecret    [32]byte
 	rooms       map[string]map[string]*Device       // roomID -> deviceID -> device
 	presence    map[string]map[string]*presence     // roomID -> deviceID -> presence
 	subs        map[string]map[chan []byte]struct{} // roomID -> set of subscriber channels
@@ -131,12 +162,26 @@ type Store struct {
 }
 
 func newStore() *Store {
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		log.Fatalf("failed to initialize secret key: %v", err)
+	}
 	return &Store{
+		idSecret:    secret,
 		rooms:       make(map[string]map[string]*Device),
 		presence:    make(map[string]map[string]*presence),
 		subs:        make(map[string]map[chan []byte]struct{}),
 		broadcastCh: make(map[string]chan struct{}),
 	}
+}
+
+func (s *Store) publicID(roomID, deviceID string) string {
+	mac := hmac.New(sha256.New, s.idSecret[:])
+	mac.Write([]byte(roomID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(deviceID))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:16])
 }
 
 // isOnline must be called with s.mu held. A device that has ever opened a
@@ -158,34 +203,38 @@ func (s *Store) lastSeen(roomID string, d *Device) time.Time {
 	return t
 }
 
-func (s *Store) upsert(u deviceUpdate) bool {
+func (s *Store) upsert(u deviceUpdate) (string, int) {
+	tokHash := sha256.Sum256([]byte(u.DeviceToken))
+
 	s.mu.Lock()
 	room, ok := s.rooms[u.RoomID]
 	if !ok {
 		if len(s.rooms) >= maxRooms {
 			s.mu.Unlock()
-			return false
+			return "", http.StatusServiceUnavailable
 		}
 		room = make(map[string]*Device)
 		s.rooms[u.RoomID] = room
 	}
 
-	// ⚡ Bolt: Update existing device struct in-place to avoid heap
-	// allocations on every heartbeat, reducing GC pressure.
+	now := time.Now()
 	if dev, exists := room[u.DeviceID]; exists {
+		if dev.hasToken && subtle.ConstantTimeCompare(dev.tokenHash[:], tokHash[:]) != 1 {
+			s.mu.Unlock()
+			return "", http.StatusForbidden
+		}
 		dev.Name = u.Name
 		dev.Level = u.Level
 		dev.Charging = u.Charging
 		dev.ChargingTime = u.ChargingTime
 		dev.DischargingTime = u.DischargingTime
 		dev.Supported = u.Supported
-		dev.UserAgent = u.UserAgent
 		dev.Info = u.Info
-		dev.UpdatedAt = time.Now()
+		dev.UpdatedAt = now
 	} else {
 		if len(room) >= maxDevices {
 			s.mu.Unlock()
-			return false
+			return "", http.StatusServiceUnavailable
 		}
 		room[u.DeviceID] = &Device{
 			ID:              u.DeviceID,
@@ -195,27 +244,41 @@ func (s *Store) upsert(u deviceUpdate) bool {
 			ChargingTime:    u.ChargingTime,
 			DischargingTime: u.DischargingTime,
 			Supported:       u.Supported,
-			UserAgent:       u.UserAgent,
 			Info:            u.Info,
-			UpdatedAt:       time.Now(),
+			UpdatedAt:       now,
+			tokenHash:       tokHash,
+			hasToken:        true,
 		}
 	}
 
+	pubID := s.publicID(u.RoomID, u.DeviceID)
 	s.mu.Unlock()
 	s.broadcast(u.RoomID)
-	return true
+	return pubID, http.StatusOK
 }
 
-func (s *Store) remove(roomID, deviceID string) {
+func (s *Store) remove(roomID, deviceID, deviceToken string) int {
+	tokHash := sha256.Sum256([]byte(deviceToken))
+
 	s.mu.Lock()
 	if room, ok := s.rooms[roomID]; ok {
-		delete(room, deviceID)
+		if dev, exists := room[deviceID]; exists {
+			if dev.hasToken && subtle.ConstantTimeCompare(dev.tokenHash[:], tokHash[:]) != 1 {
+				s.mu.Unlock()
+				return http.StatusForbidden
+			}
+			delete(room, deviceID)
+		}
 	}
 	if p := s.presence[roomID][deviceID]; p != nil && p.conns == 0 {
 		delete(s.presence[roomID], deviceID)
+		if len(s.presence[roomID]) == 0 {
+			delete(s.presence, roomID)
+		}
 	}
 	s.mu.Unlock()
 	s.broadcast(roomID)
+	return http.StatusOK
 }
 
 // attach records a newly opened stream for a device.
@@ -278,6 +341,7 @@ func (s *Store) snapshot(roomID string) roomSnapshot {
 		d.lastOnline = online
 
 		c := *d
+		c.ID = s.publicID(roomID, d.ID)
 		c.Online = online
 		c.LastSeen = s.lastSeen(roomID, d)
 		if p := s.presence[roomID][d.ID]; p != nil && p.conns > 0 {
@@ -287,7 +351,6 @@ func (s *Store) snapshot(roomID string) roomSnapshot {
 		}
 		list = append(list, c)
 	}
-	// ⚡ Bolt: Unlock before sorting to reduce global lock contention
 	s.mu.Unlock()
 
 	slices.SortFunc(list, func(a, b Device) int {
@@ -366,7 +429,8 @@ func (s *Store) broadcaster(roomID string, ch chan struct{}) {
 
 func (s *Store) broadcast(roomID string) {
 	s.mu.Lock()
-	// ⚡ Bolt: Cleanup empty rooms to prevent goroutine and memory leaks
+	defer s.mu.Unlock()
+
 	if len(s.rooms[roomID]) == 0 && len(s.subs[roomID]) == 0 {
 		if ch, ok := s.broadcastCh[roomID]; ok {
 			close(ch)
@@ -374,19 +438,14 @@ func (s *Store) broadcast(roomID string) {
 		}
 		delete(s.rooms, roomID)
 		delete(s.presence, roomID)
-		s.mu.Unlock()
 		return
 	}
 
-	// ⚡ Bolt: Skip expensive JSON serialization if no one is listening.
-	// But first, we must sync lastOnline to prevent cleanupStale from
-	// infinitely triggering broadcasts.
 	if len(s.subs[roomID]) == 0 {
 		now := time.Now()
 		for _, d := range s.rooms[roomID] {
 			d.lastOnline = s.isOnline(roomID, d, now)
 		}
-		s.mu.Unlock()
 		return
 	}
 
@@ -396,7 +455,6 @@ func (s *Store) broadcast(roomID string) {
 		s.broadcastCh[roomID] = ch
 		go s.broadcaster(roomID, ch)
 	}
-	s.mu.Unlock()
 
 	select {
 	case ch <- struct{}{}:
@@ -406,7 +464,7 @@ func (s *Store) broadcast(roomID string) {
 
 // cleanupStale periodically notices devices whose online state changed
 // because their heartbeat stopped, and drops devices offline for too long.
-func (s *Store) cleanupStale() {
+func (s *Store) cleanupStale(limiter *ipLimiter) {
 	ticker := time.NewTicker(cleanupEvery)
 	defer ticker.Stop()
 	for range ticker.C {
@@ -420,6 +478,9 @@ func (s *Store) cleanupStale() {
 					delete(room, deviceID)
 					if p := s.presence[roomID][deviceID]; p != nil && p.conns == 0 {
 						delete(s.presence[roomID], deviceID)
+						if len(s.presence[roomID]) == 0 {
+							delete(s.presence, roomID)
+						}
 					}
 					affected[roomID] = struct{}{}
 				} else if online != d.lastOnline {
@@ -434,19 +495,167 @@ func (s *Store) cleanupStale() {
 		for roomID := range affected {
 			s.broadcast(roomID)
 		}
+		if limiter != nil {
+			limiter.cleanup(now)
+		}
 	}
 }
 
-var validID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
 
-// ⚡ Bolt: Pre-allocate static JSON response to avoid heap allocations
-// and reflection overhead on high-frequency endpoints.
+type ipLimiter struct {
+	mu       sync.Mutex
+	buckets  map[string]*bucket
+	sseCount map[string]int
+}
+
+func newIPLimiter() *ipLimiter {
+	return &ipLimiter{
+		buckets:  make(map[string]*bucket),
+		sseCount: make(map[string]int),
+	}
+}
+
+func (l *ipLimiter) allowPost(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= maxTrackedIPs {
+			for k, v := range l.buckets {
+				if now.Sub(v.last) > 5*time.Minute {
+					delete(l.buckets, k)
+				}
+			}
+			if len(l.buckets) >= maxTrackedIPs {
+				return false
+			}
+		}
+		b = &bucket{tokens: postBurst, last: now}
+		l.buckets[ip] = b
+	} else {
+		elapsed := now.Sub(b.last).Seconds()
+		if elapsed > 0 {
+			b.tokens = math.Min(postBurst, b.tokens+elapsed*postRate)
+		}
+		b.last = now
+	}
+
+	if b.tokens < 1.0 {
+		return false
+	}
+	b.tokens -= 1.0
+	return true
+}
+
+func (l *ipLimiter) acquireSSE(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.sseCount[ip] >= maxSSEPerIP {
+		return false
+	}
+	if _, exists := l.sseCount[ip]; !exists && len(l.sseCount) >= maxTrackedIPs {
+		return false
+	}
+	l.sseCount[ip]++
+	return true
+}
+
+func (l *ipLimiter) releaseSSE(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if c := l.sseCount[ip]; c <= 1 {
+		delete(l.sseCount, ip)
+	} else {
+		l.sseCount[ip] = c - 1
+	}
+}
+
+func (l *ipLimiter) cleanup(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for ip, b := range l.buckets {
+		if now.Sub(b.last) > 10*time.Minute {
+			delete(l.buckets, ip)
+		}
+	}
+}
+
+// clientIP extracts the client IP safely. Forwarded headers are only trusted
+// when the immediate peer is loopback (e.g. local Caddy reverse proxy), and the
+// rightmost valid X-Forwarded-For entry is chosen to resist client spoofing.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if net.ParseIP(candidate) != nil {
+					return candidate
+				}
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
+			return xri
+		}
+	}
+	return host
+}
+
+func sameOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && strings.EqualFold(u.Host, r.Host)
+}
+
+func isJSONContentType(r *http.Request) bool {
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	return strings.HasPrefix(ct, "application/json")
+}
+
+func validBatteryTime(v *float64) bool {
+	if v == nil {
+		return true
+	}
+	return !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= -1 && *v <= maxBatteryTime
+}
+
 var okResponse = []byte("{\"ok\":true}\n")
 
 func writeOK(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	w.Write(okResponse)
+	_, _ = w.Write(okResponse)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeTooManyRequests(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "5")
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
 }
 
 func secureHeaders(next http.Handler) http.Handler {
@@ -454,126 +663,161 @@ func secureHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-XSS-Protection", "0")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com")
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self'; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
 
-func (s *Store) handleBattery(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
-		return
-	}
-	var u deviceUpdate
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&u); err != nil {
-		http.Error(w, "invalid json", http.StatusBadRequest)
-		return
-	}
-	if !validID.MatchString(u.RoomID) || !validID.MatchString(u.DeviceID) {
-		http.Error(w, "invalid roomId or deviceId", http.StatusBadRequest)
-		return
-	}
-	if u.Name == "" {
-		u.Name = "Unknown device"
-	}
-	u.Name = clip(u.Name, 80)
-	u.UserAgent = clip(u.UserAgent, 200)
-	u.Info.sanitize()
-	if !s.upsert(u) {
-		http.Error(w, "server at capacity", http.StatusServiceUnavailable)
-		return
-	}
-	writeOK(w)
-}
-
-func main() {
-	store := newStore()
-	go store.cleanupStale()
-
-	sub, err := fs.Sub(staticFiles, "static")
-	if err != nil {
-		log.Fatal(err)
-	}
-	fileServer := http.FileServer(http.FS(sub))
-
-	mux := http.NewServeMux()
-	mux.Handle("/", fileServer)
-
-	mux.HandleFunc("/api/battery", store.handleBattery)
-
-	mux.HandleFunc("/api/leave", func(w http.ResponseWriter, r *http.Request) {
+func (s *Store) handleBattery(limiter *ipLimiter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		if !sameOrigin(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if !isJSONContentType(r) {
 			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
 			return
 		}
-		var req leaveRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil {
+		if limiter != nil && !limiter.allowPost(clientIP(r), time.Now()) {
+			writeTooManyRequests(w)
+			return
+		}
+		var u deviceUpdate
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBatteryBody)).Decode(&u); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
-		if validID.MatchString(req.RoomID) && validID.MatchString(req.DeviceID) {
-			store.remove(req.RoomID, req.DeviceID)
+		if !validID.MatchString(u.RoomID) || !validID.MatchString(u.DeviceID) || !validToken.MatchString(u.DeviceToken) {
+			http.Error(w, "invalid roomId, deviceId, or deviceToken", http.StatusBadRequest)
+			return
+		}
+		if u.Level != nil {
+			if math.IsNaN(*u.Level) || math.IsInf(*u.Level, 0) || *u.Level < 0 || *u.Level > 1 {
+				http.Error(w, "invalid battery level", http.StatusBadRequest)
+				return
+			}
+		}
+		if !validBatteryTime(u.ChargingTime) || !validBatteryTime(u.DischargingTime) {
+			http.Error(w, "invalid battery time", http.StatusBadRequest)
+			return
+		}
+		u.Name = sanitizeText(u.Name, maxNameRunes)
+		if u.Name == "" {
+			u.Name = "Unknown device"
+		}
+		u.Info.sanitize()
+
+		pubID, status := s.upsert(u)
+		if status == http.StatusForbidden {
+			http.Error(w, "invalid device token", http.StatusForbidden)
+			return
+		}
+		if status != http.StatusOK {
+			http.Error(w, "server at capacity", status)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "publicId": pubID})
+	}
+}
+
+func (s *Store) handleLeave(limiter *ipLimiter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !sameOrigin(r) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		if !isJSONContentType(r) {
+			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+			return
+		}
+		if limiter != nil && !limiter.allowPost(clientIP(r), time.Now()) {
+			writeTooManyRequests(w)
+			return
+		}
+		var req leaveRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxLeaveBody)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if !validID.MatchString(req.RoomID) || !validID.MatchString(req.DeviceID) || !validToken.MatchString(req.DeviceToken) {
+			http.Error(w, "invalid roomId, deviceId, or deviceToken", http.StatusBadRequest)
+			return
+		}
+		if status := s.remove(req.RoomID, req.DeviceID, req.DeviceToken); status == http.StatusForbidden {
+			http.Error(w, "invalid device token", http.StatusForbidden)
+			return
 		}
 		writeOK(w)
-	})
+	}
+}
 
-	mux.HandleFunc("/api/stream", func(w http.ResponseWriter, r *http.Request) {
+func (s *Store) handleStream(limiter *ipLimiter) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		roomID := r.URL.Query().Get("roomId")
 		if !validID.MatchString(roomID) {
 			http.Error(w, "invalid roomId", http.StatusBadRequest)
 			return
 		}
-		// deviceId is optional; when present, the open stream marks that
-		// device as connected in real time.
 		deviceID := r.URL.Query().Get("deviceId")
 		if deviceID != "" && !validID.MatchString(deviceID) {
 			http.Error(w, "invalid deviceId", http.StatusBadRequest)
 			return
 		}
+		ip := clientIP(r)
+		if limiter != nil {
+			if !limiter.acquireSSE(ip) {
+				writeTooManyRequests(w)
+				return
+			}
+			defer limiter.releaseSSE(ip)
+		}
+
 		flusher, ok := w.(http.Flusher)
 		if !ok {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
 
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-store") // 🛡️ Sentinel: prevent browser from caching sensitive SSE data
-		w.Header().Set("Connection", "keep-alive")
-
-		ch := store.subscribe(roomID)
+		ch := s.subscribe(roomID)
 		if ch == nil {
 			http.Error(w, "server at capacity", http.StatusServiceUnavailable)
 			return
 		}
+		defer s.unsubscribe(roomID, ch)
 
 		if deviceID != "" {
-			if !store.attach(roomID, deviceID) {
-				store.unsubscribe(roomID, ch)
+			if !s.attach(roomID, deviceID) {
 				http.Error(w, "server at capacity", http.StatusServiceUnavailable)
 				return
 			}
-			defer store.detach(roomID, deviceID)
+			defer s.detach(roomID, deviceID)
 		}
 
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		defer store.unsubscribe(roomID, ch)
-
-		// Send the current snapshot immediately.
-		initial, _ := json.Marshal(store.snapshot(roomID))
-		w.Write([]byte("data: "))
-		w.Write(initial)
-		w.Write([]byte("\n\n"))
+		initial, _ := json.Marshal(s.snapshot(roomID))
+		_, _ = w.Write([]byte("data: "))
+		_, _ = w.Write(initial)
+		_, _ = w.Write([]byte("\n\n"))
 		flusher.Flush()
 
 		keepalive := time.NewTicker(15 * time.Second)
@@ -585,16 +829,39 @@ func main() {
 			case <-ctx.Done():
 				return
 			case payload := <-ch:
-				w.Write([]byte("data: "))
-				w.Write(payload)
-				w.Write([]byte("\n\n"))
+				_, _ = w.Write([]byte("data: "))
+				_, _ = w.Write(payload)
+				_, _ = w.Write([]byte("\n\n"))
 				flusher.Flush()
 			case <-keepalive.C:
-				w.Write([]byte(": ping\n\n"))
+				_, _ = w.Write([]byte(": ping\n\n"))
 				flusher.Flush()
 			}
 		}
-	})
+	}
+}
+
+func newHandler(store *Store, limiter *ipLimiter, staticFS fs.FS) http.Handler {
+	fileServer := http.FileServer(http.FS(staticFS))
+
+	mux := http.NewServeMux()
+	mux.Handle("/", fileServer)
+	mux.HandleFunc("/api/battery", store.handleBattery(limiter))
+	mux.HandleFunc("/api/leave", store.handleLeave(limiter))
+	mux.HandleFunc("/api/stream", store.handleStream(limiter))
+
+	return secureHeaders(mux)
+}
+
+func main() {
+	store := newStore()
+	limiter := newIPLimiter()
+	go store.cleanupStale(limiter)
+
+	sub, err := fs.Sub(staticFiles, "static")
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	addr := os.Getenv("ADDR")
 	if addr == "" {
@@ -603,7 +870,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           secureHeaders(mux),
+		Handler:           newHandler(store, limiter, sub),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       120 * time.Second,
