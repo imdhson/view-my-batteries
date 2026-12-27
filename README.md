@@ -15,7 +15,9 @@
 
 - **입장 및 ID 복사**: ID 검증 및 인라인 오류 표시, 대시보드 상단 `ID 복사` 버튼
 - **기기 이름 즉시 변경**: 방에서 나갔다 들어오지 않고 `이 기기` 카드의 `이름 변경` 버튼으로 바로 수정
-- **배터리 상태 시각화**: 잔량별 색상 구분(Teal 51~100%, Amber 21~50%, Danger 20% 이하), 저배터리(20% 이하·비충전) 카드 강조, 1초 간격 경량 소수점 연출(정수/소수 시각 분리)
+- **배터리 상태 시각화 및 자체 추정**: 잔량별 색상 구분(Teal 51~100%, Amber 21~50%, Danger 20% 이하), 저배터리(20% 이하·방전) 카드 강조, OS 예상 시간에 의존하지 않는 순수 서버 메모리 기반 남은 시간 추정(시간 감쇠 가중 평균, 충전 80~100% CC-CV 감속 보정, 실시간 지연 보정, 충전 중 순방전 감지) 및 실측 기반 소수점 2자리 실시간 보간(속도 `%/h`·안정성 표시 포함)
+- **화면 꺼짐 방지(Screen Wake Lock)**: 앱을 보고 있는 동안 화면이 꺼지지 않도록 Screen Wake Lock을 자동 유지하고, 탭 복귀 시 자동으로 다시 획득
+- **PWA 지원**: `manifest.webmanifest`, 아이콘, 서비스 워커(`/sw.js`)를 포함해 모바일·데스크톱 홈 화면에 독립 앱으로 설치 가능
 - **오프라인 기기 필터**: `오프라인 숨기기` 토글로 온라인 기기만 집중 확인
 - **배터리 없는 기기 지원**: 데스크톱 PC나 Battery Status API를 지원하지 않는 브라우저는 접속 상태와 OS·브라우저 요약만 표시
 - **접근성**: 네이티브 `<dialog>` 모달, 시맨틱 랜드마크, `aria-live` 알림, 명확한 `:focus-visible` 포커스 링, 모바일 터치 영역 최적화
@@ -62,4 +64,4 @@ go build -o view-my-batteries .
 ## 기술 스택
 
 - 백엔드: Go (표준 라이브러리 `net/http`만 사용, 외부 의존성 없음)
-- 프런트엔드: 순수 HTML/CSS/JavaScript (`static/index.html`, `static/app.css`, `static/app.js`, `static/favicon.svg`)
+- 프런트엔드: 순수 HTML/CSS/JavaScript + PWA (`static/index.html`, `static/app.css`, `static/app.js`, `static/sw.js`, `static/manifest.webmanifest`)

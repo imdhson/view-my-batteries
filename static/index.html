@@ -6,8 +6,15 @@
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f4f4f5">
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">
+  <meta name="description" content="같은 ID를 입력한 모든 기기의 배터리 잔량과 예상 남은 시간을 실시간으로 확인합니다.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="내 배터리">
   <title>내 배터리 보기 · cciicc battery</title>
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/app.js"></script>
 </head>
@@ -61,6 +68,7 @@
 
     <footer class="card-footer">
       <a href="https://cciicc.cc" rel="noopener noreferrer">cciicc.cc</a>
+      <button type="button" id="btn-install-join" class="btn btn--inline" hidden>앱 설치</button>
       <span>로그인 없이 실시간 동기화 · 메모리 전용</span>
     </footer>
   </main>
@@ -72,9 +80,15 @@
           <span class="brand-word">cciicc</span>
           <span class="brand-sub">/ battery</span>
         </div>
-        <div id="conn-status" class="conn-badge" role="status" aria-live="polite">
-          <span class="status-dot" aria-hidden="true"></span>
-          <span id="conn-status-text">연결 중</span>
+        <div class="topbar-badges">
+          <div id="wakelock-status" class="status-pill" hidden>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="wakelock-status-text">화면 유지</span>
+          </div>
+          <div id="conn-status" class="conn-badge" role="status" aria-live="polite">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="conn-status-text">연결 중</span>
+          </div>
         </div>
       </div>
 
@@ -84,6 +98,7 @@
           <span id="room-label" class="room-id-text"></span>
         </h1>
         <div class="toolbar-actions">
+          <button type="button" id="btn-install" class="btn btn--sm" hidden>앱 설치</button>
           <button type="button" id="btn-copy-id" class="btn btn--sm">ID 복사</button>
           <button type="button" id="btn-toggle-offline" class="btn btn--sm" aria-pressed="false">오프라인 숨기기</button>
           <button type="button" id="leave-btn" class="btn btn--sm btn--danger-outline">나가기</button>

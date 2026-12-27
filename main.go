@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -103,17 +104,19 @@ func (i *DeviceInfo) sanitize() {
 type Device struct {
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
-	Level           *float64   `json:"level"`
-	Charging        *bool      `json:"charging"`
-	ChargingTime    *float64   `json:"chargingTime"`
-	DischargingTime *float64   `json:"dischargingTime"`
-	Supported       bool       `json:"supported"`
-	Info            DeviceInfo `json:"info"`
-	Online          bool       `json:"online"`
-	ConnectedAt     *time.Time `json:"connectedAt,omitempty"`
-	LastSeen        time.Time  `json:"lastSeen"`
-	UpdatedAt       time.Time  `json:"updatedAt"`
+	Level           *float64         `json:"level"`
+	Charging        *bool            `json:"charging"`
+	ChargingTime    *float64         `json:"chargingTime"`
+	DischargingTime *float64         `json:"dischargingTime"`
+	Supported       bool             `json:"supported"`
+	Info            DeviceInfo       `json:"info"`
+	Online          bool             `json:"online"`
+	ConnectedAt     *time.Time       `json:"connectedAt,omitempty"`
+	LastSeen        time.Time        `json:"lastSeen"`
+	UpdatedAt       time.Time        `json:"updatedAt"`
+	Estimate        *BatteryEstimate `json:"estimate,omitempty"`
 
+	estimator  batteryEstimator
 	lastOnline bool     // online state as of the last snapshot
 	tokenHash  [32]byte // SHA-256 hash of deviceToken for ownership checks
 	hasToken   bool
@@ -226,29 +229,36 @@ func (s *Store) upsert(u deviceUpdate) (string, int) {
 		dev.Name = u.Name
 		dev.Level = u.Level
 		dev.Charging = u.Charging
-		dev.ChargingTime = u.ChargingTime
-		dev.DischargingTime = u.DischargingTime
+		dev.ChargingTime = nil
+		dev.DischargingTime = nil
 		dev.Supported = u.Supported
 		dev.Info = u.Info
 		dev.UpdatedAt = now
+		if u.Supported && u.Level != nil && u.Charging != nil {
+			dev.estimator.observe(*u.Level, *u.Charging, now)
+		} else {
+			dev.estimator = batteryEstimator{}
+		}
 	} else {
 		if len(room) >= maxDevices {
 			s.mu.Unlock()
 			return "", http.StatusServiceUnavailable
 		}
-		room[u.DeviceID] = &Device{
-			ID:              u.DeviceID,
-			Name:            u.Name,
-			Level:           u.Level,
-			Charging:        u.Charging,
-			ChargingTime:    u.ChargingTime,
-			DischargingTime: u.DischargingTime,
-			Supported:       u.Supported,
-			Info:            u.Info,
-			UpdatedAt:       now,
-			tokenHash:       tokHash,
-			hasToken:        true,
+		dev := &Device{
+			ID:        u.DeviceID,
+			Name:      u.Name,
+			Level:     u.Level,
+			Charging:  u.Charging,
+			Supported: u.Supported,
+			Info:      u.Info,
+			UpdatedAt: now,
+			tokenHash: tokHash,
+			hasToken:  true,
 		}
+		if u.Supported && u.Level != nil && u.Charging != nil {
+			dev.estimator.observe(*u.Level, *u.Charging, now)
+		}
+		room[u.DeviceID] = dev
 	}
 
 	pubID := s.publicID(u.RoomID, u.DeviceID)
@@ -344,6 +354,7 @@ func (s *Store) snapshot(roomID string) roomSnapshot {
 		c.ID = s.publicID(roomID, d.ID)
 		c.Online = online
 		c.LastSeen = s.lastSeen(roomID, d)
+		c.Estimate = d.estimator.snapshot()
 		if p := s.presence[roomID][d.ID]; p != nil && p.conns > 0 {
 			since := p.since
 			c.ConnectedAt = &since
@@ -666,7 +677,7 @@ func secureHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self' https://static.cloudflareinsights.com; img-src 'self'; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self' https://static.cloudflareinsights.com; worker-src 'self'; manifest-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -704,9 +715,14 @@ func (s *Store) handleBattery(limiter *ipLimiter) http.HandlerFunc {
 				return
 			}
 		}
-		if !validBatteryTime(u.ChargingTime) || !validBatteryTime(u.DischargingTime) {
-			http.Error(w, "invalid battery time", http.StatusBadRequest)
-			return
+		// OS-reported chargingTime/dischargingTime are intentionally ignored in
+		// favor of server-side estimation; normalize rather than failing on
+		// buggy OS driver values.
+		if !validBatteryTime(u.ChargingTime) {
+			u.ChargingTime = nil
+		}
+		if !validBatteryTime(u.DischargingTime) {
+			u.DischargingTime = nil
 		}
 		u.Name = sanitizeText(u.Name, maxNameRunes)
 		if u.Name == "" {
@@ -842,10 +858,22 @@ func (s *Store) handleStream(limiter *ipLimiter) http.HandlerFunc {
 }
 
 func newHandler(store *Store, limiter *ipLimiter, staticFS fs.FS) http.Handler {
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	fileServer := http.FileServer(http.FS(staticFS))
 
+	staticHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sw.js":
+			w.Header().Set("Cache-Control", "no-cache")
+		case "/manifest.webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	})
+
 	mux := http.NewServeMux()
-	mux.Handle("/", fileServer)
+	mux.Handle("/", staticHandler)
 	mux.HandleFunc("/api/battery", store.handleBattery(limiter))
 	mux.HandleFunc("/api/leave", store.handleLeave(limiter))
 	mux.HandleFunc("/api/stream", store.handleStream(limiter))

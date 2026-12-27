@@ -369,7 +369,15 @@ input[type="text"][aria-invalid="true"] {
   flex-wrap: wrap;
 }
 
-.conn-badge {
+.topbar-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.conn-badge,
+.status-pill {
   display: inline-flex;
   align-items: center;
   gap: 7px;
@@ -381,6 +389,16 @@ input[type="text"][aria-invalid="true"] {
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
+}
+
+.status-pill.is-active {
+  border-color: var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+}
+
+.status-pill.is-active .status-dot {
+  background-color: var(--brand);
 }
 
 .conn-badge.is-live {
@@ -697,9 +715,78 @@ input[type="text"][aria-invalid="true"] {
   color: var(--muted);
 }
 
+.battery-time {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .charge-label {
   font-weight: 700;
   color: var(--brand-text);
+  white-space: nowrap;
+}
+
+.charge-label--warn {
+  color: var(--warning);
+}
+
+.battery-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.battery-rate {
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.battery-rate--charging {
+  color: var(--brand-text);
+}
+
+.battery-rate--draining {
+  color: var(--muted);
+}
+
+.battery-rate--warn {
+  color: var(--warning);
+}
+
+.confidence-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background-color: var(--surface-2);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.confidence-tag--high {
+  border-color: var(--brand-border);
+  background-color: var(--brand-bg);
+  color: var(--brand-text);
+}
+
+.confidence-tag--medium {
+  border-color: var(--border);
+  background-color: var(--surface-2);
+  color: var(--text);
+}
+
+.confidence-tag--low {
+  border-color: var(--border);
+  background-color: var(--surface-2);
+  color: var(--muted);
 }
 
 .unsupported-box {
